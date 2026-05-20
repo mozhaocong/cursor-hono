@@ -1,0 +1,19 @@
+{
+  "scripts": {
+    "hono-create": "honoCli hono-create",
+    "hono-dev": "honoCli hono-dev -p 3015  -r ./src/router ",
+    "honoCreate": "honoCli hono-create"
+  },
+  "dependencies": {
+    "hono": "^4.7.2",
+    "@ht/eslint-config-ts": "^1.0.0",
+    "@ht/hono-cli": "1.1.18"
+  },
+  "name": "hono",
+  "version": "1.0.0",
+  "description": "",
+  "license": "ISC",
+  "author": "",
+  "type": "commonjs",
+  "main": "index.js"
+}
