@@ -5,9 +5,15 @@
     "honoCreate": "honoCli hono-create"
   },
   "dependencies": {
-    "hono": "^4.7.2",
+    "@ai-sdk/openai": "^3.0.64",
     "@ht/eslint-config-ts": "^1.0.0",
-    "@ht/hono-cli": "1.1.18"
+    "@ht/hono-cli": "1.1.18",
+    "@types/node": "^25.9.1",
+    "ai": "^6.0.185",
+    "dotenv": "^17.4.2",
+    "hono": "^4.7.2",
+    "openai": "^6.38.0",
+    "zod": "^4.4.3"
   },
   "name": "hono",
   "version": "1.0.0",
