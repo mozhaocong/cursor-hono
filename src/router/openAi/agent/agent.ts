@@ -47,7 +47,8 @@ const webSearch = webSearchTool({ externalWebAccess: true })
 // ── Agent & Runner ─────────────────────────────────────────────────────────────
 export const assistantAgent = new Agent({
   name: 'SmartAssistant',
-  model: 'gpt-5.5',
+  model: 'gpt-5.4-mini',
+  // model: 'gpt-5.5',
   instructions: `你是一个智能助手，具备以下工具能力：
 - 查询当前时间（get_current_time）
 - 计算数学表达式（calculate）
