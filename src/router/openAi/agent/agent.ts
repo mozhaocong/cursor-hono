@@ -8,6 +8,8 @@ import {
   webSearchTool,
 } from '@openai/agents'
 import { z } from 'zod'
+import { randomUUID } from 'crypto'
+import { encodeStreamLine, handleStreamEvent, TraceCollector, type AgentStreamLine } from './trace'
 
 // gpt-5.5 带工具调用必须使用 Responses API（Chat Completions 会 400）
 
@@ -40,7 +42,6 @@ const calculateTool = tool({
   },
 })
 
-// OpenAI 托管联网搜索，无需自建天气/新闻等 HTTP 接口
 const webSearch = webSearchTool({ externalWebAccess: true })
 
 // ── Agent & Runner ─────────────────────────────────────────────────────────────
@@ -82,12 +83,20 @@ function extractText(msg: UIMessage): string {
     .join('')
 }
 
-// ── 核心流函数 ────────────────────────────────────────────────────────────────
+function enqueueLine(
+  controller: ReadableStreamDefaultController<Uint8Array>,
+  line: AgentStreamLine
+) {
+  controller.enqueue(encodeStreamLine(line))
+}
+
+// ── 核心流函数（NDJSON：text + trace_step + trace_final）────────────────────
 export async function runAgentStream(
   rawMessages: UIMessage[],
   apiKey: string
 ): Promise<ReadableStream<Uint8Array>> {
   setDefaultOpenAIKey(apiKey)
+  const runId = randomUUID()
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const history: any[] = rawMessages
@@ -98,27 +107,45 @@ export async function runAgentStream(
     })
 
   const streamResult = await runner.run(assistantAgent, history, { stream: true })
-  const encoder = new TextEncoder()
+  const collector = new TraceCollector()
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
         for await (const event of streamResult) {
           if (event.type === 'raw_model_stream_event' && event.data.type === 'output_text_delta') {
-            controller.enqueue(encoder.encode(event.data.delta))
+            enqueueLine(controller, { type: 'text', delta: event.data.delta })
+          }
+
+          const step = handleStreamEvent(event, collector)
+          if (step) {
+            enqueueLine(controller, { type: 'trace_step', step })
+            if (step.kind === 'model_response') {
+              enqueueLine(controller, { type: 'trace_usage', usage: collector.getLiveUsage() })
+            }
           }
         }
+
         await streamResult.completed
+
+        const trace = collector.buildFinalTrace({
+          runId,
+          agent: assistantAgent,
+          inputMessages: history,
+          streamResult,
+        })
+        enqueueLine(controller, { type: 'trace_final', trace })
+
         if (streamResult.error) {
           const message =
             streamResult.error instanceof Error
               ? streamResult.error.message
               : String(streamResult.error)
-          controller.enqueue(encoder.encode(`\n\n[错误] ${message}`))
+          enqueueLine(controller, { type: 'text', delta: `\n\n[错误] ${message}` })
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        controller.enqueue(encoder.encode(`\n\n[错误] ${message}`))
+        enqueueLine(controller, { type: 'text', delta: `\n\n[错误] ${message}` })
       } finally {
         controller.close()
       }
