@@ -2,11 +2,17 @@ import { Hono } from 'hono'
 import chatRoute from './chat/route'
 import agentRoute from './agent/route'
 import multiAgentRoute from './multiAgent/route'
+import langGraphRoute from './langGraph/route'
+import embeddingRoute from './embedding/route'
+import knowledgeBaseRoute from './knowledgeBase/route'
 
 const app = new Hono()
 
 app.route('/', chatRoute)
 app.route('/', agentRoute)
 app.route('/', multiAgentRoute)
+app.route('/', langGraphRoute)
+app.route('/', embeddingRoute)
+app.route('/', knowledgeBaseRoute)
 
 export default app
