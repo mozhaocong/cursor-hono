@@ -1,5 +1,16 @@
-import { generateText, type ModelMessage } from 'ai'
-import { openai } from '@ai-sdk/openai'
+import type OpenAI from 'openai'
+import { OPENAI_MODELS } from '../openai'
+
+export type ChatMessage = OpenAI.Chat.Completions.ChatCompletionMessageParam
+
+function messageContent(msg: ChatMessage): string {
+  const { content } = msg
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((p) => ('text' in p && typeof p.text === 'string' ? p.text : ''))
+    .join('')
+}
 
 // 中/日/韩字符 ≈ 1 token；ASCII ≈ 0.25 token；每条消息约 4 token 格式开销
 export function estimateTokens(text: string): number {
@@ -10,27 +21,24 @@ export function estimateTokens(text: string): number {
   return Math.ceil(n)
 }
 
-export function messageTokens(msg: ModelMessage): number {
-  const content =
-    typeof msg.content === 'string'
-      ? msg.content
-      : Array.isArray(msg.content)
-        ? msg.content.map((p) => ('text' in p ? (p as { text: string }).text : '')).join('')
-        : ''
-  return estimateTokens(content)
+export function messageTokens(msg: ChatMessage): number {
+  return estimateTokens(messageContent(msg))
 }
 
 // 给历史消息预留 6000 token；其中 65% 留给近期对话，35% 留给摘要
 const HISTORY_BUDGET = 6_000
 const RECENT_RATIO = 0.65
 
-export async function optimizeContext(messages: ModelMessage[]): Promise<ModelMessage[]> {
+export async function optimizeContext(
+  messages: ChatMessage[],
+  openai: OpenAI,
+): Promise<ChatMessage[]> {
   const total = messages.reduce((s, m) => s + messageTokens(m), 0)
 
   if (total <= HISTORY_BUDGET) return messages
 
   const recentBudget = Math.floor(HISTORY_BUDGET * RECENT_RATIO)
-  const recent: ModelMessage[] = []
+  const recent: ChatMessage[] = []
   let used = 0
 
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -43,9 +51,9 @@ export async function optimizeContext(messages: ModelMessage[]): Promise<ModelMe
   const old = messages.slice(0, messages.length - recent.length)
   if (old.length === 0) return messages
 
-  const { text: summary } = await generateText({
-    model: openai('gpt-4o-mini'),
-    maxOutputTokens: 300,
+  const completion = await openai.chat.completions.create({
+    model: OPENAI_MODELS.summary,
+    max_tokens: 300,
     messages: [
       {
         role: 'system',
@@ -55,7 +63,9 @@ export async function optimizeContext(messages: ModelMessage[]): Promise<ModelMe
     ],
   })
 
-  const summaryMsg: ModelMessage = {
+  const summary = completion.choices[0]?.message?.content ?? ''
+
+  const summaryMsg: ChatMessage = {
     role: 'system',
     content: `【历史摘要（已压缩 ${old.length} 条消息，约 ${total - used} tokens）】\n${summary}`,
   }

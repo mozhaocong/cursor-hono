@@ -5,10 +5,10 @@ import {
   handoff,
   user as userMsg,
   assistant as assistantMsg,
-  setDefaultOpenAIKey,
 } from '@openai/agents'
 import { z } from 'zod'
 import { randomUUID } from 'crypto'
+import { configureOpenAIAgents, OPENAI_MODELS } from '../openai'
 import {
   encodeStreamLine,
   handleStreamEvent,
@@ -47,7 +47,7 @@ const getCurrentTimeTool = tool({
 /** 数学专家：只处理数学计算 */
 const mathAgent = new Agent({
   name: '数学专家',
-  model: 'gpt-5.4-mini',
+  model: OPENAI_MODELS.chat,
   instructions: `你是数学计算专家，专门处理数学运算和计算问题。
 - 用 calculate 工具执行计算
 - 用清晰、简洁的中文解释结果
@@ -58,7 +58,7 @@ const mathAgent = new Agent({
 /** 时间助手：只处理时间/日期问题 */
 const timeAgent = new Agent({
   name: '时间助手',
-  model: 'gpt-5.4-mini',
+  model: OPENAI_MODELS.chat,
   instructions: `你是时间助手，专门回答时间和日期相关问题。
 - 用 get_current_time 工具获取当前时间
 - 用简洁的中文回答`,
@@ -73,7 +73,7 @@ const timeAgent = new Agent({
  */
 const triageAgent = new Agent({
   name: '分诊助手',
-  model: 'gpt-5.4-mini',
+  model: OPENAI_MODELS.chat,
   instructions: `你是智能分诊助手，负责将用户问题路由给最合适的专家。
 
 路由规则：
@@ -126,7 +126,7 @@ export async function runMultiAgentStream(
   rawMessages: UIMessage[],
   apiKey: string
 ): Promise<ReadableStream<Uint8Array>> {
-  setDefaultOpenAIKey(apiKey)
+  configureOpenAIAgents(apiKey)
   const runId = randomUUID()
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

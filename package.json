@@ -2,6 +2,7 @@
   "scripts": {
     "hono-create": "honoCli hono-create",
     "hono-dev": "honoCli hono-dev -p 3015  -r ./src/router ",
+    "hono-debug": "port=3015 routerPath=./src/router bun --inspect --hot run node_modules/@ht/hono-cli/src/index.ts",
     "honoCreate": "honoCli hono-create",
     "seed": "node scripts/seed-knowledge.mjs",
     "qdrant": "docker start qdrant || docker run -d --name qdrant -p 6333:6333 -p 6334:6334 -v qdrant_storage:/qdrant/storage qdrant/qdrant",
@@ -18,6 +19,7 @@
     "@langchain/openai": "^1.4.6",
     "@openai/agents": "^0.11.4",
     "@qdrant/js-client-rest": "^1.18.0",
+    "@tavily/core": "^0.7.3",
     "@types/node": "^25.9.1",
     "ai": "^6.0.185",
     "dotenv": "^17.4.2",

@@ -1,22 +1,22 @@
 import { Hono } from 'hono'
-import { streamText, convertToModelMessages } from 'ai'
-import { openai } from '@ai-sdk/openai'
-import { optimizeContext } from './context'
+import { getOpenAIApiKey } from '../openai'
+import { runChatStream } from './chat'
 
 const app = new Hono()
 
 app.post('/openAi/chat', async (c) => {
   const { messages } = await c.req.json()
+  const apiKey = getOpenAIApiKey()
 
-  const modelMessages = await convertToModelMessages(messages)
-  const optimized = await optimizeContext(modelMessages)
+  const stream = await runChatStream(messages, apiKey)
 
-  const result = streamText({
-    model: openai('gpt-5.4-mini'),
-    messages: optimized,
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Transfer-Encoding': 'chunked',
+      'Cache-Control': 'no-cache',
+    },
   })
-
-  return result.toTextStreamResponse()
 })
 
 export default app

@@ -1,4 +1,5 @@
 import type { Agent, RunStreamEvent } from '@openai/agents'
+import type { WeatherCardPayload } from '../tools/weather'
 
 interface CompletedStreamResult {
   finalOutput: unknown
@@ -30,6 +31,7 @@ export interface TokenUsageStats {
 
 export type AgentStreamLine =
   | { type: 'text'; delta: string }
+  | { type: 'weather_card'; data: WeatherCardPayload }
   | { type: 'trace_step'; step: TraceStep }
   | { type: 'trace_usage'; usage: TokenUsageStats }
   | { type: 'trace_final'; trace: AgentRunTrace }
@@ -154,9 +156,8 @@ export class TraceCollector {
     const completedAt = Date.now()
     const startedAt = completedAt - Math.round(performance.now() - this.runStarted)
 
-    const toolNames = (params.agent.tools as Array<{ name?: string; type?: string }>).map(
-      (t) => t.name ?? t.type ?? 'unknown'
-    )
+    const tools = (params.agent.tools as Array<{ name?: string; type?: string }> | undefined) ?? []
+    const toolNames = tools.map((t) => t.name ?? t.type ?? 'unknown')
     const instructions =
       typeof params.agent.instructions === 'string'
         ? params.agent.instructions
@@ -181,12 +182,14 @@ export class TraceCollector {
       },
       output: {
         finalOutput: params.streamResult.finalOutput,
-        items: params.streamResult.newItems.map((item) => item.toJSON()),
+        items: (params.streamResult.newItems ?? []).map((item) =>
+          typeof item.toJSON === 'function' ? item.toJSON() : item,
+        ),
       },
       steps: this.steps,
-      usage: buildTokenUsageStats(params.streamResult.state.usage),
+      usage: buildTokenUsageStats(params.streamResult.state?.usage),
       rawProvider: {
-        responses: params.streamResult.rawResponses,
+        responses: params.streamResult.rawResponses ?? [],
         streamEvents: this.streamEvents,
       },
     }

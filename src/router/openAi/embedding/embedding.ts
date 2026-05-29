@@ -1,4 +1,4 @@
-import { client } from '../client'
+import { client, OPENAI_MODELS } from '../openai'
 
 export interface EmbeddingItem {
   index: number
@@ -20,7 +20,7 @@ export async function createEmbeddings(
   texts: string[],
   dimensions?: number
 ): Promise<EmbeddingResult> {
-  const model = 'text-embedding-3-small'
+  const model = OPENAI_MODELS.embedding
   const params: Parameters<typeof client.embeddings.create>[0] = {
     model,
     input: texts,

@@ -1,8 +1,9 @@
 import { v4 as uuidv4 } from 'uuid'
 import { qdrantClient } from '../../qdrant/client'
 import { createEmbeddings } from '../embedding/embedding'
+import { OPENAI_MODELS } from '../openai'
 
-export const EMBEDDING_MODEL = 'text-embedding-3-small'
+export const EMBEDDING_MODEL = OPENAI_MODELS.embedding
 export const DEFAULT_VECTOR_SIZE = 1536
 
 export interface KnowledgeItem {

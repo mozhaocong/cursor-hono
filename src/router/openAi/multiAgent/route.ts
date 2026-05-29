@@ -1,11 +1,12 @@
 import { Hono } from 'hono'
+import { getOpenAIApiKey } from '../openai'
 import { runMultiAgentStream } from './multiAgent'
 
 const app = new Hono()
 
 app.post('/openAi/multi-agent', async (c) => {
   const { messages } = await c.req.json()
-  const apiKey = process.env.OPENAI_API_KEY ?? ''
+  const apiKey = getOpenAIApiKey()
 
   const stream = await runMultiAgentStream(messages, apiKey)
 

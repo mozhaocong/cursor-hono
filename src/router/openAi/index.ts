@@ -5,6 +5,7 @@ import multiAgentRoute from './multiAgent/route'
 import langGraphRoute from './langGraph/route'
 import embeddingRoute from './embedding/route'
 import knowledgeBaseRoute from './knowledgeBase/route'
+import ragGraphRoute from './ragGraph/route'
 
 const app = new Hono()
 
@@ -14,5 +15,6 @@ app.route('/', multiAgentRoute)
 app.route('/', langGraphRoute)
 app.route('/', embeddingRoute)
 app.route('/', knowledgeBaseRoute)
+app.route('/', ragGraphRoute)
 
 export default app
