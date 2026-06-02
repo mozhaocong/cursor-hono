@@ -1,8 +1,11 @@
+import type OpenAI from 'openai'
 import {
   createAgentOpenAIClient,
+  createOpenAIClient,
   formatStreamErrorMessage,
   getAgentApiKey,
   getChatModelId,
+  getOpenAIApiKey,
 } from '../openai'
 import { optimizeContext, type ChatMessage } from './context'
 
@@ -16,6 +19,95 @@ export interface UIMessage {
   parts: UIMessagePart[]
 }
 
+/** 前端传来的附件（图片用 base64 data URL，文本文件用原始文本内容） */
+export interface IncomingAttachment {
+  type: 'image' | 'file'
+  data: string
+  name: string
+  mimeType?: string
+}
+
+// ── 系统提示 ──────────────────────────────────────────────────────────────────
+
+const SYSTEM_PROMPT = `你是一个智能助手，支持以下能力：
+
+1. **generate_image**：当用户要求「生成/创建/画/绘制」一张全新图片时使用。
+   - 将用户的中文描述改写为高质量英文提示词再传入。
+   - 不得用于标注或修改用户已上传的图片。
+
+2. **edit_image**：当用户已上传图片，且要求对其进行标注、圈出、高亮、修改时使用。
+   - 典型场景：「帮我圈出不同的地方」「在图上标出差异」「请把 X 位置标红」。
+   - instruction 字段写清楚要在哪里做什么标注（英文、具体位置描述）。
+   - 需要用户已上传图片；如果没有上传图片，请告知用户先上传。
+
+工具选择原则：
+- 有上传图片 + 要求标注/修改 → edit_image
+- 无上传图片 / 要求创建新图 → generate_image
+- 纯文字分析（如找不同、描述图片）→ 直接回答，无需调用工具`
+
+// ── 工具定义 ──────────────────────────────────────────────────────────────────
+
+const GENERATE_IMAGE_TOOL: OpenAI.Chat.ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: 'generate_image',
+    description:
+      '创建一张全新图片（不基于任何已上传图片）。仅在用户要求生成、创建、画、绘制全新图片时使用。' +
+      '★ 不可用于标注或修改用户已上传的图片，那种情况请用 edit_image。',
+    parameters: {
+      type: 'object',
+      required: ['prompt'],
+      properties: {
+        prompt: {
+          type: 'string',
+          description: '高质量英文图片提示词（80–150词，描述主体、风格、光线、构图）',
+        },
+        size: {
+          type: 'string',
+          enum: ['1024x1024', '1024x1536', '1536x1024'],
+          description: '图片尺寸，默认 1024x1024',
+        },
+        quality: {
+          type: 'string',
+          enum: ['low', 'medium', 'high'],
+          description: '图片质量，默认 medium',
+        },
+      },
+    },
+  },
+}
+
+const EDIT_IMAGE_TOOL: OpenAI.Chat.ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: 'edit_image',
+    description:
+      '对用户已上传的图片进行标注、圈出、高亮或可视化修改。' +
+      '典型场景：圈出差异、标记位置、添加箭头/文字说明。' +
+      '★ 只有用户已上传图片时才能调用此工具。',
+    parameters: {
+      type: 'object',
+      required: ['instruction'],
+      properties: {
+        instruction: {
+          type: 'string',
+          description:
+            '对图片编辑的详细英文指令。务必精确描述标注位置和方式，' +
+            '例如：Draw a bright red circle around the rightmost beverage cup in the top image, ' +
+            'which is absent or different in the bottom image.',
+        },
+        size: {
+          type: 'string',
+          enum: ['1024x1024', '1024x1536', '1536x1024'],
+          description: '输出尺寸，默认 1024x1024',
+        },
+      },
+    },
+  },
+}
+
+// ── 消息转换 ──────────────────────────────────────────────────────────────────
+
 function extractText(msg: UIMessage): string {
   return msg.parts
     .filter((p): p is UIMessagePart & { type: 'text'; text: string } => p.type === 'text')
@@ -23,42 +115,296 @@ function extractText(msg: UIMessage): string {
     .join('')
 }
 
-function toOpenAIMessages(rawMessages: UIMessage[]): ChatMessage[] {
-  return rawMessages
-    .filter((m) => m.role === 'user' || m.role === 'assistant' || m.role === 'system')
-    .map((m) => ({
-      role: m.role,
-      content: extractText(m),
-    }))
+function toOpenAIMessages(rawMessages: UIMessage[], attachments: IncomingAttachment[] = []): ChatMessage[] {
+  const filtered = rawMessages.filter(
+    (m) => m.role === 'user' || m.role === 'assistant' || m.role === 'system'
+  )
+
+  return filtered.map((m, idx) => {
+    const text = extractText(m)
+    const isLastUser = idx === filtered.length - 1 && m.role === 'user'
+
+    if (isLastUser && attachments.length > 0) {
+      const content: OpenAI.Chat.ChatCompletionContentPart[] = []
+      if (text) content.push({ type: 'text', text })
+
+      for (const att of attachments) {
+        if (att.type === 'image') {
+          content.push({ type: 'image_url', image_url: { url: att.data, detail: 'high' } })
+        } else {
+          content.push({ type: 'text', text: `\n\n[附件: ${att.name}]\n\`\`\`\n${att.data}\n\`\`\`` })
+        }
+      }
+
+      return { role: 'user', content }
+    }
+
+    return { role: m.role, content: text }
+  })
 }
+
+// ── NDJSON 工具函数 ────────────────────────────────────────────────────────────
+
+const enc = new TextEncoder()
+
+function writeLine(
+  ctrl: ReadableStreamDefaultController<Uint8Array>,
+  obj: Record<string, unknown>
+): void {
+  ctrl.enqueue(enc.encode(JSON.stringify(obj) + '\n'))
+}
+
+// ── 图片生成（全新图片）────────────────────────────────────────────────────────
+
+async function generateImageForTool(
+  apiKey: string,
+  prompt: string,
+  size = '1024x1024',
+  quality = 'medium'
+): Promise<{ b64?: string; url?: string }> {
+  const openai = createOpenAIClient(apiKey)
+  const response = await openai.images.generate({
+    model: 'gpt-image-2',
+    prompt,
+    n: 1,
+    size: size as '1024x1024' | '1024x1536' | '1536x1024',
+    quality: quality as 'low' | 'medium' | 'high',
+  })
+  return {
+    b64: (response.data[0] as { b64_json?: string })?.b64_json,
+    url: response.data[0]?.url,
+  }
+}
+
+// ── 图片编辑（标注已上传图片）──────────────────────────────────────────────────
+
+async function editImageForTool(
+  apiKey: string,
+  instruction: string,
+  imageDataUrl: string,
+  mimeType = 'image/png',
+  size = '1024x1024'
+): Promise<{ b64?: string; url?: string }> {
+  const openai = createOpenAIClient(apiKey)
+
+  // 将 base64 data URL 转为 File 对象（OpenAI SDK 需要）
+  const base64Data = imageDataUrl.replace(/^data:[^;]+;base64,/, '')
+  const buffer = Buffer.from(base64Data, 'base64')
+  const file = new File([buffer], 'upload.png', { type: mimeType })
+
+  const response = (await openai.images.edit({
+    model: 'gpt-image-2',
+    image: file,
+    prompt: instruction,
+    n: 1,
+    size: size as '1024x1024' | '1024x1536' | '1536x1024',
+  } as Parameters<typeof openai.images.edit>[0])) as { data: { b64_json?: string; url?: string }[] }
+
+  return {
+    b64: response.data[0]?.b64_json,
+    url: response.data[0]?.url,
+  }
+}
+
+// ── 主流函数 ──────────────────────────────────────────────────────────────────
 
 export async function runChatStream(
   rawMessages: UIMessage[],
   apiKey: string,
+  attachments: IncomingAttachment[] = [],
 ): Promise<ReadableStream<Uint8Array>> {
-  const openai = createAgentOpenAIClient(apiKey || getAgentApiKey())
-  const messages = toOpenAIMessages(rawMessages)
-  const optimized = await optimizeContext(messages, openai)
+  const chatClient = createAgentOpenAIClient(apiKey || getAgentApiKey())
+  const imgApiKey = getOpenAIApiKey()
+  const hasImageAttachment = attachments.some((a) => a.type === 'image')
 
-  const stream = await openai.chat.completions.create({
-    model: getChatModelId(),
-    messages: optimized,
-    stream: true,
-  })
+  console.log('[chat] runChatStream called, msgs:', rawMessages.length,
+    'attachments:', attachments.length, 'hasImage:', hasImageAttachment)
+
+  const initialMessages = toOpenAIMessages(rawMessages, attachments)
+
+  console.log('[chat] optimizeContext start, msgs:', initialMessages.length)
+  let optimized: ChatMessage[]
+  try {
+    optimized = await optimizeContext(initialMessages, chatClient)
+    console.log('[chat] optimizeContext done, optimized msgs:', optimized.length)
+  } catch (err) {
+    console.error('[chat] optimizeContext error:', err)
+    throw err
+  }
+
+  // 有上传图片时，把 edit_image 工具加入可选列表
+  const tools = hasImageAttachment
+    ? [GENERATE_IMAGE_TOOL, EDIT_IMAGE_TOOL]
+    : [GENERATE_IMAGE_TOOL]
+
+  // 系统提示（注入工具选择规则）
+  const systemMsg: ChatMessage = { role: 'system', content: SYSTEM_PROMPT }
+  const messagesWithSystem: ChatMessage[] = [systemMsg, ...optimized]
+
+  console.log('[chat] stream created, tools:', tools.map(t => t.function.name))
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
-      const encoder = new TextEncoder()
+      // 心跳保活（图片生成/编辑耗时较长）
+      const heartbeat = setInterval(() => {
+        try { controller.enqueue(enc.encode('\n')) } catch { /* closed */ }
+      }, 5000)
+
       try {
-        for await (const chunk of stream) {
-          const delta = chunk.choices[0]?.delta?.content
-          if (delta) controller.enqueue(encoder.encode(delta))
+        const currentMsgs: ChatMessage[] = [...messagesWithSystem]
+
+        // Agent 循环
+        let loopCount = 0
+        let continueLoop = true
+        while (continueLoop) {
+          loopCount++
+          console.log(`[chat] loop #${loopCount} start, msgs: ${currentMsgs.length}`)
+
+          let stream
+          try {
+            stream = await chatClient.chat.completions.create({
+              model: getChatModelId(),
+              messages: currentMsgs,
+              stream: true,
+              tools,
+              tool_choice: 'auto',
+            })
+            console.log(`[chat] loop #${loopCount} stream created`)
+          } catch (err) {
+            console.error(`[chat] loop #${loopCount} chat.completions.create error:`, err)
+            throw err
+          }
+
+          let assistantText = ''
+          let finishReason = ''
+          const toolCallMap = new Map<number, { id: string; name: string; arguments: string }>()
+
+          for await (const chunk of stream) {
+            const delta = chunk.choices[0]?.delta
+            const reason = chunk.choices[0]?.finish_reason ?? ''
+            if (reason) finishReason = reason
+
+            if (delta?.content) {
+              assistantText += delta.content
+              writeLine(controller, { type: 'text', delta: delta.content })
+            }
+
+            if (delta?.tool_calls) {
+              for (const tc of delta.tool_calls) {
+                const i = tc.index
+                if (!toolCallMap.has(i)) toolCallMap.set(i, { id: '', name: '', arguments: '' })
+                const entry = toolCallMap.get(i)!
+                if (tc.id) entry.id = tc.id
+                if (tc.function?.name) entry.name += tc.function.name
+                if (tc.function?.arguments) entry.arguments += tc.function.arguments
+              }
+            }
+          }
+
+          console.log(`[chat] loop #${loopCount} stream ended, finishReason: ${finishReason},`,
+            'toolCalls:', toolCallMap.size, 'textLen:', assistantText.length)
+
+          if (finishReason === 'tool_calls' && toolCallMap.size > 0) {
+            const toolCalls = Array.from(toolCallMap.values()).map((tc) => ({
+              type: 'function' as const,
+              id: tc.id,
+              function: { name: tc.name, arguments: tc.arguments },
+            }))
+            currentMsgs.push({
+              role: 'assistant',
+              content: assistantText || null,
+              tool_calls: toolCalls,
+            } as ChatMessage)
+
+            for (const tc of toolCalls) {
+              console.log(`[chat] tool call: ${tc.function.name}, args: ${tc.function.arguments.slice(0, 120)}`)
+
+              // ── generate_image ─────────────────────────────────────────────
+              if (tc.function.name === 'generate_image') {
+                try {
+                  const args = JSON.parse(tc.function.arguments) as {
+                    prompt: string; size?: string; quality?: string
+                  }
+                  console.log('[chat] generate_image start, prompt:', args.prompt.slice(0, 80))
+                  const result = await generateImageForTool(imgApiKey, args.prompt, args.size, args.quality)
+                  console.log('[chat] generate_image done, hasB64:', !!result.b64, 'hasUrl:', !!result.url)
+                  writeLine(controller, {
+                    type: 'image_result',
+                    data: { ...result, size: args.size ?? '1024x1024' },
+                  })
+                  currentMsgs.push({
+                    role: 'tool', tool_call_id: tc.id,
+                    content: JSON.stringify({ success: true }),
+                  } as ChatMessage)
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err)
+                  console.error('[chat] generate_image error:', err)
+                  writeLine(controller, { type: 'text', delta: `\n\n❌ 图片生成失败: ${msg}` })
+                  currentMsgs.push({
+                    role: 'tool', tool_call_id: tc.id,
+                    content: JSON.stringify({ success: false, error: msg }),
+                  } as ChatMessage)
+                }
+
+              // ── edit_image ─────────────────────────────────────────────────
+              } else if (tc.function.name === 'edit_image') {
+                const imgAtt = attachments.find((a) => a.type === 'image')
+                if (!imgAtt) {
+                  console.warn('[chat] edit_image called but no image attachment found')
+                  writeLine(controller, {
+                    type: 'text',
+                    delta: '\n\n⚠️ 请先上传图片，才能使用图片标注功能',
+                  })
+                  currentMsgs.push({
+                    role: 'tool', tool_call_id: tc.id,
+                    content: JSON.stringify({ success: false, error: 'no image attachment' }),
+                  } as ChatMessage)
+                  continue
+                }
+                try {
+                  const args = JSON.parse(tc.function.arguments) as {
+                    instruction: string; size?: string
+                  }
+                  console.log('[chat] edit_image start, instruction:', args.instruction.slice(0, 80),
+                    'mimeType:', imgAtt.mimeType, 'dataLen:', imgAtt.data.length)
+                  const result = await editImageForTool(
+                    imgApiKey, args.instruction,
+                    imgAtt.data, imgAtt.mimeType ?? 'image/png', args.size
+                  )
+                  console.log('[chat] edit_image done, hasB64:', !!result.b64, 'hasUrl:', !!result.url)
+                  writeLine(controller, {
+                    type: 'image_result',
+                    data: { ...result, size: args.size ?? '1024x1024' },
+                  })
+                  currentMsgs.push({
+                    role: 'tool', tool_call_id: tc.id,
+                    content: JSON.stringify({ success: true }),
+                  } as ChatMessage)
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err)
+                  console.error('[chat] edit_image error:', err)
+                  writeLine(controller, { type: 'text', delta: `\n\n❌ 图片标注失败: ${msg}` })
+                  currentMsgs.push({
+                    role: 'tool', tool_call_id: tc.id,
+                    content: JSON.stringify({ success: false, error: msg }),
+                  } as ChatMessage)
+                }
+              }
+            }
+
+          } else {
+            continueLoop = false
+          }
         }
+        console.log('[chat] agent loop finished')
       } catch (err) {
         const raw = err instanceof Error ? err.message : String(err)
-        controller.enqueue(encoder.encode(`\n\n[错误] ${formatStreamErrorMessage(raw)}`))
+        console.error('[chat] stream error:', err)
+        writeLine(controller, { type: 'text', delta: `\n\n❌ 错误: ${formatStreamErrorMessage(raw)}` })
       } finally {
+        clearInterval(heartbeat)
         controller.close()
+        console.log('[chat] stream closed')
       }
     },
   })
