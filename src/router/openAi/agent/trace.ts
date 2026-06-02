@@ -29,9 +29,19 @@ export interface TokenUsageStats {
   byRequest: TokenRequestUsage[]
 }
 
+export interface ImageResultPayload {
+  /** 图片 URL（gpt-image-2 默认返回 URL） */
+  url?: string
+  /** 图片 base64 数据（部分模型支持） */
+  b64?: string
+  size: string
+  revisedPrompt?: string
+}
+
 export type AgentStreamLine =
   | { type: 'text'; delta: string }
   | { type: 'weather_card'; data: WeatherCardPayload }
+  | { type: 'image_result'; data: ImageResultPayload }
   | { type: 'trace_step'; step: TraceStep }
   | { type: 'trace_usage'; usage: TokenUsageStats }
   | { type: 'trace_final'; trace: AgentRunTrace }
