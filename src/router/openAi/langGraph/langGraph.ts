@@ -9,17 +9,14 @@ import { ChatOpenAI } from '@langchain/openai'
 import { StateGraph, StateSchema, MessagesValue, END, START } from '@langchain/langgraph'
 import { ToolNode } from '@langchain/langgraph/prebuilt'
 import { tool } from '@langchain/core/tools'
-import { HumanMessage, AIMessage, BaseMessage } from '@langchain/core/messages'
+import { AIMessage, type BaseMessage } from '@langchain/core/messages'
 import { z } from 'zod'
 import { randomUUID } from 'crypto'
-import {
-  encodeStreamLine,
-  type AgentStreamLine,
-  type TokenUsageStats,
-  type TraceStep,
-} from '../agent/trace'
-import { log } from 'console'
+import type { TraceStep } from '../shared/protocol'
 import { getOpenAIBaseURL, OPENAI_MODELS } from '../openai'
+import type { UIMessage } from '../shared/uiMessage'
+import { toBaseMessages } from '../shared/langchainMessages'
+import { enqueueLine, emptyTokenUsage } from '../shared/stream'
 
 // ── 工具定义 ──────────────────────────────────────────────────────────────────
 // 工具是 LLM 可以主动调用的函数，LLM 会根据用户意图自动决定是否调用、调用哪个
@@ -136,54 +133,7 @@ function buildGraph(apiKey: string) {
 
 // ── 类型定义 ──────────────────────────────────────────────────────────────────
 
-// 前端传来的消息格式（AI SDK UIMessage 结构）
-// parts 数组支持多种内容类型（文本、图片等），这里只用到 text 类型
-export interface UIMessage {
-  role: 'user' | 'assistant' | 'system'
-  parts: { type: string; text?: string }[]
-}
 
-// 从 UIMessage 的 parts 数组中提取纯文本内容
-function extractText(msg: UIMessage): string {
-  return msg.parts
-    .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
-    .map((p) => p.text)
-    .join('')
-}
-
-// 将前端 UIMessage 格式转换成 LangChain 的 BaseMessage 格式
-// LangGraph 内部使用 HumanMessage / AIMessage 来区分对话角色
-// system 消息暂不传入（LangGraph 通过 instructions 设置）
-function toBaseMessages(rawMessages: UIMessage[]): BaseMessage[] {
-  return rawMessages
-    .filter((m) => m.role === 'user' || m.role === 'assistant')
-    .map((m) => {
-      const text = extractText(m)
-      return m.role === 'user' ? new HumanMessage(text) : new AIMessage(text)
-    })
-}
-
-// 将一条流式消息行编码后写入 ReadableStream controller
-function enqueueLine(
-  controller: ReadableStreamDefaultController<Uint8Array>,
-  line: AgentStreamLine
-) {
-  controller.enqueue(encodeStreamLine(line))
-}
-
-// 初始化空的 token 用量统计对象
-function emptyUsage(): TokenUsageStats {
-  return {
-    requests: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    totalTokens: 0,
-    cachedTokens: 0,
-    reasoningTokens: 0,
-    uncachedInputTokens: 0,
-    byRequest: [], // 每次 LLM 调用的详细用量，便于多轮工具调用场景下分别统计
-  }
-}
 
 // ── LangGraph 流函数 ──────────────────────────────────────────────────────────
 // 对外暴露的核心函数，接收对话历史和 API Key，返回一个 SSE 风格的 ReadableStream
@@ -201,7 +151,7 @@ export async function runLangGraphStream(
   const messages = toBaseMessages(rawMessages)
   const input = { messages }
 
-  const usage = emptyUsage() // 累计 token 用量
+  const usage = emptyTokenUsage() // 累计 token 用量
   const steps: TraceStep[] = [] // 按顺序记录每一步（模型调用、工具调用、工具返回）
   const rawEvents: unknown[] = [] // 保存原始 LangGraph 事件，最多 200 条，供调试用
   let stepIndex = 0

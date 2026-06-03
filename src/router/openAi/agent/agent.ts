@@ -20,7 +20,9 @@ import {
   extractLastWebSearchQuery,
   searchWebQuickRouterFallback,
 } from '../tools/webSearchFallback'
-import { encodeStreamLine, handleStreamEvent, TraceCollector, type AgentStreamLine } from './trace'
+import { handleStreamEvent, TraceCollector } from '../shared/agentTrace'
+import { extractText, type UIMessage } from '../shared/uiMessage'
+import { enqueueLine } from '../shared/stream'
 
 // ── 工具定义 ──────────────────────────────────────────────────────────────────
 const getCurrentTimeTool = tool({
@@ -92,30 +94,7 @@ function createAssistantAgent(): Agent {
 
 export const runner = new Runner()
 
-// ── 类型定义 ──────────────────────────────────────────────────────────────────
-interface UIMessagePart {
-  type: string
-  text?: string
-}
-
-export interface UIMessage {
-  role: 'user' | 'assistant' | 'system'
-  parts: UIMessagePart[]
-}
-
-function extractText(msg: UIMessage): string {
-  return msg.parts
-    .filter((p): p is UIMessagePart & { type: 'text'; text: string } => p.type === 'text')
-    .map((p) => p.text)
-    .join('')
-}
-
-function enqueueLine(
-  controller: ReadableStreamDefaultController<Uint8Array>,
-  line: AgentStreamLine
-) {
-  controller.enqueue(encodeStreamLine(line))
-}
+export type { UIMessage }
 
 function getRunErrorMessage(error: unknown): string | null {
   if (!error) return null

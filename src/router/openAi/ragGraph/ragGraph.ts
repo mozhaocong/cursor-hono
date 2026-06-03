@@ -1,16 +1,15 @@
 import { Annotation, StateGraph, START, END } from '@langchain/langgraph'
 import { ChatOpenAI } from '@langchain/openai'
-import { HumanMessage, AIMessage, SystemMessage, BaseMessage } from '@langchain/core/messages'
+import { HumanMessage, SystemMessage, type BaseMessage } from '@langchain/core/messages'
 import { randomUUID } from 'crypto'
 import { createEmbeddings } from '../embedding/embedding'
 import { qdrantClient } from '../../qdrant/client'
 import { getOpenAIBaseURL, OPENAI_MODELS } from '../openai'
-import {
-  encodeStreamLine,
-  type AgentStreamLine,
-  type TokenUsageStats,
-  type TraceStep,
-} from '../agent/trace'
+import type { TraceStep } from '../shared/protocol'
+import type { UIMessage } from '../shared/uiMessage'
+import { toBaseMessages } from '../shared/langchainMessages'
+import { enqueueLine, emptyTokenUsage } from '../shared/stream'
+import type { AgentStreamLine } from '../shared/stream'
 
 // ── 类型定义 ──────────────────────────────────────────────────────────────────
 
@@ -19,11 +18,6 @@ export interface RetrievedDoc {
   score: number
   text: string
   metadata: Record<string, unknown>
-}
-
-export interface UIMessage {
-  role: 'user' | 'assistant' | 'system'
-  parts: { type: string; text?: string }[]
 }
 
 export interface RagOptions {
@@ -70,35 +64,6 @@ const RAGAnnotation = Annotation.Root({
 })
 
 // ── 辅助函数 ──────────────────────────────────────────────────────────────────
-
-function extractText(msg: UIMessage): string {
-  return msg.parts
-    .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
-    .map((p) => p.text)
-    .join('')
-}
-
-function toBaseMessages(msgs: UIMessage[]): BaseMessage[] {
-  return msgs
-    .filter((m) => m.role === 'user' || m.role === 'assistant')
-    .map((m) => {
-      const text = extractText(m)
-      return m.role === 'user' ? new HumanMessage(text) : new AIMessage(text)
-    })
-}
-
-function emptyUsage(): TokenUsageStats {
-  return {
-    requests: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    totalTokens: 0,
-    cachedTokens: 0,
-    reasoningTokens: 0,
-    uncachedInputTokens: 0,
-    byRequest: [],
-  }
-}
 
 // ── 图构建 ────────────────────────────────────────────────────────────────────
 
@@ -204,14 +169,14 @@ export async function runRagGraphStream(
     embeddingUsage: null,
   }
 
-  const usage = emptyUsage()
+  const usage = emptyTokenUsage()
   const steps: TraceStep[] = []
   let stepIndex = 0
   let finalText = ''
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
-      const enqueue = (line: AgentStreamLine) => controller.enqueue(encodeStreamLine(line))
+      const enqueue = (line: AgentStreamLine) => enqueueLine(controller, line)
 
       try {
         const eventStream = graph.streamEvents(input, { version: 'v2', runId })

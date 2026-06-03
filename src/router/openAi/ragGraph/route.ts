@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { getOpenAIApiKey } from '../openai'
 import { runRagGraphStream } from './ragGraph'
+import { ndjsonStreamResponse } from '../shared/stream'
 
 const app = new Hono()
 
@@ -23,14 +24,7 @@ app.post('/openAi/rag-graph', async (c) => {
     apiKey,
     { collectionName, limit, scoreThreshold },
   )
-
-  return new Response(stream, {
-    headers: {
-      'Content-Type': 'application/x-ndjson; charset=utf-8',
-      'Transfer-Encoding': 'chunked',
-      'Cache-Control': 'no-cache',
-    },
-  })
+  return ndjsonStreamResponse(stream)
 })
 
 export default app

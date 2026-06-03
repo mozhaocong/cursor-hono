@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { getOpenAIApiKey } from '../openai'
 import { runChatStream } from './chat'
+import { ndjsonStreamResponse } from '../shared/stream'
 
 const app = new Hono()
 
@@ -29,13 +30,7 @@ app.post('/openAi/chat', async (c) => {
     return c.json({ error: String(err) }, 500)
   }
 
-  return new Response(stream, {
-    headers: {
-      'Content-Type': 'application/x-ndjson; charset=utf-8',
-      'Transfer-Encoding': 'chunked',
-      'Cache-Control': 'no-cache',
-    },
-  })
+  return ndjsonStreamResponse(stream)
 })
 
 export default app

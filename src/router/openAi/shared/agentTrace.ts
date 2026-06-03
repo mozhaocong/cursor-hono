@@ -1,5 +1,17 @@
+// ── @openai/agents 框架专用 Trace 工具 ────────────────────────────────────────
+// agent 和 multiAgent 都使用 @openai/agents，共享此文件的基础设施。
+// 其他业务模块（langGraph / imageGraph / ragGraph / chat）不应引用此文件。
+
 import type { Agent, RunStreamEvent } from '@openai/agents'
-import type { WeatherCardPayload } from '../tools/weather'
+import {
+  emptyTokenUsage,
+  type TokenRequestUsage,
+  type TokenUsageStats,
+  type TraceStep,
+  type AgentRunTrace,
+} from './protocol'
+
+// ── 内部类型 ──────────────────────────────────────────────────────────────────
 
 interface CompletedStreamResult {
   finalOutput: unknown
@@ -8,81 +20,75 @@ interface CompletedStreamResult {
   state: { usage: unknown }
 }
 
-export interface TokenRequestUsage {
-  index: number
-  endpoint: string
-  inputTokens: number
-  outputTokens: number
-  totalTokens: number
-  cachedTokens: number
-  reasoningTokens: number
+// ── 工具函数 ──────────────────────────────────────────────────────────────────
+
+function num(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0
 }
 
-export interface TokenUsageStats {
-  requests: number
-  inputTokens: number
-  outputTokens: number
-  totalTokens: number
-  cachedTokens: number
-  reasoningTokens: number
-  uncachedInputTokens: number
-  byRequest: TokenRequestUsage[]
-}
-
-export interface ImageResultPayload {
-  /** 图片 URL（gpt-image-2 默认返回 URL） */
-  url?: string
-  /** 图片 base64 数据（部分模型支持） */
-  b64?: string
-  size: string
-  revisedPrompt?: string
-}
-
-export type AgentStreamLine =
-  | { type: 'text'; delta: string }
-  | { type: 'weather_card'; data: WeatherCardPayload }
-  | { type: 'image_result'; data: ImageResultPayload }
-  | { type: 'trace_step'; step: TraceStep }
-  | { type: 'trace_usage'; usage: TokenUsageStats }
-  | { type: 'trace_final'; trace: AgentRunTrace }
-
-export interface TraceStep {
-  index: number
-  kind: 'tool_call' | 'tool_output' | 'message' | 'model_response' | 'raw_event'
-  name: string
-  atMs: number
-  durationMs?: number
-  usage?: unknown
-  detail?: unknown
-}
-
-export interface AgentRunTrace {
-  runId: string
-  model: string
-  instructions: string
-  toolNames: string[]
-  startedAt: string
-  completedAt: string
-  durationMs: number
-  input: {
-    messages: unknown[]
-    agent: { name: string; model: string; instructions: string; tools: string[] }
-  }
-  output: {
-    finalOutput: unknown
-    items: unknown[]
-  }
-  steps: TraceStep[]
-  usage: TokenUsageStats
-  rawProvider: {
-    responses: unknown[]
-    streamEvents: unknown[]
+function normalizeRawUsage(raw: unknown): {
+  input: number; output: number; total: number; cached: number; reasoning: number
+} | null {
+  if (!raw || typeof raw !== 'object') return null
+  const u = raw as Record<string, unknown>
+  const input = num(u.input_tokens ?? u.inputTokens)
+  const output = num(u.output_tokens ?? u.outputTokens)
+  const total = num(u.total_tokens ?? u.totalTokens) || input + output
+  const inDetails = (u.input_tokens_details ?? u.inputTokensDetails) as Record<string, unknown> | undefined
+  const outDetails = (u.output_tokens_details ?? u.outputTokensDetails) as Record<string, unknown> | undefined
+  return {
+    input,
+    output,
+    total,
+    cached: num(inDetails?.cached_tokens ?? inDetails?.cachedTokens),
+    reasoning: num(outDetails?.reasoning_tokens ?? outDetails?.reasoningTokens),
   }
 }
 
-export function encodeStreamLine(line: AgentStreamLine): Uint8Array {
-  return new TextEncoder().encode(`${JSON.stringify(line)}\n`)
+export function buildTokenUsageStats(usage: unknown): TokenUsageStats {
+  if (!usage || typeof usage !== 'object') return emptyTokenUsage()
+
+  const u = usage as {
+    requests?: number
+    inputTokens?: number
+    outputTokens?: number
+    totalTokens?: number
+    requestUsageEntries?: Array<Record<string, unknown>>
+  }
+
+  const byRequest: TokenRequestUsage[] = (u.requestUsageEntries ?? []).map((entry, i) => {
+    const inDetails = (entry.inputTokensDetails ?? entry.input_tokens_details) as Record<string, unknown> | undefined
+    const outDetails = (entry.outputTokensDetails ?? entry.output_tokens_details) as Record<string, unknown> | undefined
+    const input = num(entry.inputTokens ?? entry.input_tokens)
+    const cached = num(inDetails?.cached_tokens ?? inDetails?.cachedTokens)
+    return {
+      index: i + 1,
+      endpoint: String(entry.endpoint ?? 'unknown'),
+      inputTokens: input,
+      outputTokens: num(entry.outputTokens ?? entry.output_tokens),
+      totalTokens: num(entry.totalTokens ?? entry.total_tokens) || input + num(entry.outputTokens),
+      cachedTokens: cached,
+      reasoningTokens: num(outDetails?.reasoning_tokens ?? outDetails?.reasoningTokens),
+    }
+  })
+
+  const cachedTokens = byRequest.reduce((s, r) => s + r.cachedTokens, 0)
+  const reasoningTokens = byRequest.reduce((s, r) => s + r.reasoningTokens, 0)
+  const inputTokens = u.inputTokens ?? byRequest.reduce((s, r) => s + r.inputTokens, 0)
+
+  return {
+    requests: u.requests ?? byRequest.length,
+    inputTokens,
+    outputTokens: u.outputTokens ?? byRequest.reduce((s, r) => s + r.outputTokens, 0),
+    totalTokens: u.totalTokens ?? inputTokens + (u.outputTokens ?? 0),
+    cachedTokens,
+    reasoningTokens,
+    uncachedInputTokens: Math.max(0, inputTokens - cachedTokens),
+    byRequest,
+  }
 }
+
+// ── TraceCollector ─────────────────────────────────────────────────────────────
 
 export class TraceCollector {
   private readonly runStarted = performance.now()
@@ -238,105 +244,7 @@ export class TraceCollector {
   }
 }
 
-function emptyTokenUsage(): TokenUsageStats {
-  return {
-    requests: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    totalTokens: 0,
-    cachedTokens: 0,
-    reasoningTokens: 0,
-    uncachedInputTokens: 0,
-    byRequest: [],
-  }
-}
-
-function normalizeRawUsage(raw: unknown): {
-  input: number
-  output: number
-  total: number
-  cached: number
-  reasoning: number
-} | null {
-  if (!raw || typeof raw !== 'object') return null
-  const u = raw as Record<string, unknown>
-  const input = num(u.input_tokens ?? u.inputTokens)
-  const output = num(u.output_tokens ?? u.outputTokens)
-  const total = num(u.total_tokens ?? u.totalTokens) || input + output
-  const inDetails = (u.input_tokens_details ?? u.inputTokensDetails) as Record<string, unknown> | undefined
-  const outDetails = (u.output_tokens_details ?? u.outputTokensDetails) as Record<string, unknown> | undefined
-  return {
-    input,
-    output,
-    total,
-    cached: num(inDetails?.cached_tokens ?? inDetails?.cachedTokens),
-    reasoning: num(outDetails?.reasoning_tokens ?? outDetails?.reasoningTokens),
-  }
-}
-
-function num(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) ? v : 0
-}
-
-export function buildTokenUsageStats(usage: unknown): TokenUsageStats {
-  if (!usage || typeof usage !== 'object') return emptyTokenUsage()
-
-  const u = usage as {
-    requests?: number
-    inputTokens?: number
-    outputTokens?: number
-    totalTokens?: number
-    requestUsageEntries?: Array<Record<string, unknown>>
-  }
-
-  const byRequest: TokenRequestUsage[] = (u.requestUsageEntries ?? []).map((entry, i) => {
-    const inDetails = (entry.inputTokensDetails ?? entry.input_tokens_details) as
-      | Record<string, unknown>
-      | undefined
-    const outDetails = (entry.outputTokensDetails ?? entry.output_tokens_details) as
-      | Record<string, unknown>
-      | undefined
-    const input = num(entry.inputTokens ?? entry.input_tokens)
-    const cached = num(inDetails?.cached_tokens ?? inDetails?.cachedTokens)
-    return {
-      index: i + 1,
-      endpoint: String(entry.endpoint ?? 'unknown'),
-      inputTokens: input,
-      outputTokens: num(entry.outputTokens ?? entry.output_tokens),
-      totalTokens: num(entry.totalTokens ?? entry.total_tokens) || input + num(entry.outputTokens),
-      cachedTokens: cached,
-      reasoningTokens: num(outDetails?.reasoning_tokens ?? outDetails?.reasoningTokens),
-    }
-  })
-
-  const cachedTokens = byRequest.reduce((s, r) => s + r.cachedTokens, 0)
-  const reasoningTokens = byRequest.reduce((s, r) => s + r.reasoningTokens, 0)
-  const inputTokens = u.inputTokens ?? byRequest.reduce((s, r) => s + r.inputTokens, 0)
-
-  return {
-    requests: u.requests ?? byRequest.length,
-    inputTokens,
-    outputTokens: u.outputTokens ?? byRequest.reduce((s, r) => s + r.outputTokens, 0),
-    totalTokens: u.totalTokens ?? inputTokens + (u.outputTokens ?? 0),
-    cachedTokens,
-    reasoningTokens,
-    uncachedInputTokens: Math.max(0, inputTokens - cachedTokens),
-    byRequest,
-  }
-}
-
-export function mergeTokenUsage(a: TokenUsageStats, b: TokenUsageStats): TokenUsageStats {
-  return {
-    requests: a.requests + b.requests,
-    inputTokens: a.inputTokens + b.inputTokens,
-    outputTokens: a.outputTokens + b.outputTokens,
-    totalTokens: a.totalTokens + b.totalTokens,
-    cachedTokens: a.cachedTokens + b.cachedTokens,
-    reasoningTokens: a.reasoningTokens + b.reasoningTokens,
-    uncachedInputTokens: a.uncachedInputTokens + b.uncachedInputTokens,
-    byRequest: [...a.byRequest, ...b.byRequest],
-  }
-}
+// ── handleStreamEvent ─────────────────────────────────────────────────────────
 
 export function handleStreamEvent(
   event: RunStreamEvent,

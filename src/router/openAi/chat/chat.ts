@@ -1,31 +1,17 @@
 import type OpenAI from 'openai'
 import {
   createAgentOpenAIClient,
-  createOpenAIClient,
   formatStreamErrorMessage,
   getAgentApiKey,
   getChatModelId,
   getOpenAIApiKey,
 } from '../openai'
 import { optimizeContext, type ChatMessage } from './context'
+import { extractText, type UIMessage, type IncomingAttachment } from '../shared/uiMessage'
+import { enqueueLine, startHeartbeat } from '../shared/stream'
+import { generateImage, editImageFromDataUrl } from '../shared/openaiImages'
 
-interface UIMessagePart {
-  type: string
-  text?: string
-}
-
-export interface UIMessage {
-  role: 'user' | 'assistant' | 'system'
-  parts: UIMessagePart[]
-}
-
-/** 前端传来的附件（图片用 base64 data URL，文本文件用原始文本内容） */
-export interface IncomingAttachment {
-  type: 'image' | 'file'
-  data: string
-  name: string
-  mimeType?: string
-}
+export type { UIMessage, IncomingAttachment }
 
 // ── 系统提示 ──────────────────────────────────────────────────────────────────
 
@@ -108,13 +94,6 @@ const EDIT_IMAGE_TOOL: OpenAI.Chat.ChatCompletionTool = {
 
 // ── 消息转换 ──────────────────────────────────────────────────────────────────
 
-function extractText(msg: UIMessage): string {
-  return msg.parts
-    .filter((p): p is UIMessagePart & { type: 'text'; text: string } => p.type === 'text')
-    .map((p) => p.text)
-    .join('')
-}
-
 function toOpenAIMessages(rawMessages: UIMessage[], attachments: IncomingAttachment[] = []): ChatMessage[] {
   const filtered = rawMessages.filter(
     (m) => m.role === 'user' || m.role === 'assistant' || m.role === 'system'
@@ -143,68 +122,6 @@ function toOpenAIMessages(rawMessages: UIMessage[], attachments: IncomingAttachm
   })
 }
 
-// ── NDJSON 工具函数 ────────────────────────────────────────────────────────────
-
-const enc = new TextEncoder()
-
-function writeLine(
-  ctrl: ReadableStreamDefaultController<Uint8Array>,
-  obj: Record<string, unknown>
-): void {
-  ctrl.enqueue(enc.encode(JSON.stringify(obj) + '\n'))
-}
-
-// ── 图片生成（全新图片）────────────────────────────────────────────────────────
-
-async function generateImageForTool(
-  apiKey: string,
-  prompt: string,
-  size = '1024x1024',
-  quality = 'medium'
-): Promise<{ b64?: string; url?: string }> {
-  const openai = createOpenAIClient(apiKey)
-  const response = await openai.images.generate({
-    model: 'gpt-image-2',
-    prompt,
-    n: 1,
-    size: size as '1024x1024' | '1024x1536' | '1536x1024',
-    quality: quality as 'low' | 'medium' | 'high',
-  })
-  return {
-    b64: (response.data[0] as { b64_json?: string })?.b64_json,
-    url: response.data[0]?.url,
-  }
-}
-
-// ── 图片编辑（标注已上传图片）──────────────────────────────────────────────────
-
-async function editImageForTool(
-  apiKey: string,
-  instruction: string,
-  imageDataUrl: string,
-  mimeType = 'image/png',
-  size = '1024x1024'
-): Promise<{ b64?: string; url?: string }> {
-  const openai = createOpenAIClient(apiKey)
-
-  // 将 base64 data URL 转为 File 对象（OpenAI SDK 需要）
-  const base64Data = imageDataUrl.replace(/^data:[^;]+;base64,/, '')
-  const buffer = Buffer.from(base64Data, 'base64')
-  const file = new File([buffer], 'upload.png', { type: mimeType })
-
-  const response = (await openai.images.edit({
-    model: 'gpt-image-2',
-    image: file,
-    prompt: instruction,
-    n: 1,
-    size: size as '1024x1024' | '1024x1536' | '1536x1024',
-  } as Parameters<typeof openai.images.edit>[0])) as { data: { b64_json?: string; url?: string }[] }
-
-  return {
-    b64: response.data[0]?.b64_json,
-    url: response.data[0]?.url,
-  }
-}
 
 // ── 主流函数 ──────────────────────────────────────────────────────────────────
 
@@ -241,14 +158,12 @@ export async function runChatStream(
   const systemMsg: ChatMessage = { role: 'system', content: SYSTEM_PROMPT }
   const messagesWithSystem: ChatMessage[] = [systemMsg, ...optimized]
 
-  console.log('[chat] stream created, tools:', tools.map(t => t.function.name))
+  console.log('[chat] stream created, tools:', tools.map(t => 'function' in t ? t.function.name : '?'))
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       // 心跳保活（图片生成/编辑耗时较长）
-      const heartbeat = setInterval(() => {
-        try { controller.enqueue(enc.encode('\n')) } catch { /* closed */ }
-      }, 5000)
+      const stopHeartbeat = startHeartbeat(controller)
 
       try {
         const currentMsgs: ChatMessage[] = [...messagesWithSystem]
@@ -286,7 +201,7 @@ export async function runChatStream(
 
             if (delta?.content) {
               assistantText += delta.content
-              writeLine(controller, { type: 'text', delta: delta.content })
+              enqueueLine(controller, { type: 'text', delta: delta.content })
             }
 
             if (delta?.tool_calls) {
@@ -326,9 +241,9 @@ export async function runChatStream(
                     prompt: string; size?: string; quality?: string
                   }
                   console.log('[chat] generate_image start, prompt:', args.prompt.slice(0, 80))
-                  const result = await generateImageForTool(imgApiKey, args.prompt, args.size, args.quality)
+                  const result = await generateImage({ apiKey: imgApiKey, prompt: args.prompt, size: args.size, quality: args.quality })
                   console.log('[chat] generate_image done, hasB64:', !!result.b64, 'hasUrl:', !!result.url)
-                  writeLine(controller, {
+                  enqueueLine(controller, {
                     type: 'image_result',
                     data: { ...result, size: args.size ?? '1024x1024' },
                   })
@@ -339,7 +254,7 @@ export async function runChatStream(
                 } catch (err) {
                   const msg = err instanceof Error ? err.message : String(err)
                   console.error('[chat] generate_image error:', err)
-                  writeLine(controller, { type: 'text', delta: `\n\n❌ 图片生成失败: ${msg}` })
+                  enqueueLine(controller, { type: 'text', delta: `\n\n❌ 图片生成失败: ${msg}` })
                   currentMsgs.push({
                     role: 'tool', tool_call_id: tc.id,
                     content: JSON.stringify({ success: false, error: msg }),
@@ -351,7 +266,7 @@ export async function runChatStream(
                 const imgAtt = attachments.find((a) => a.type === 'image')
                 if (!imgAtt) {
                   console.warn('[chat] edit_image called but no image attachment found')
-                  writeLine(controller, {
+                  enqueueLine(controller, {
                     type: 'text',
                     delta: '\n\n⚠️ 请先上传图片，才能使用图片标注功能',
                   })
@@ -367,12 +282,15 @@ export async function runChatStream(
                   }
                   console.log('[chat] edit_image start, instruction:', args.instruction.slice(0, 80),
                     'mimeType:', imgAtt.mimeType, 'dataLen:', imgAtt.data.length)
-                  const result = await editImageForTool(
-                    imgApiKey, args.instruction,
-                    imgAtt.data, imgAtt.mimeType ?? 'image/png', args.size
-                  )
+                  const result = await editImageFromDataUrl({
+                    apiKey: imgApiKey,
+                    instruction: args.instruction,
+                    imageDataUrl: imgAtt.data,
+                    mimeType: imgAtt.mimeType ?? 'image/png',
+                    size: args.size,
+                  })
                   console.log('[chat] edit_image done, hasB64:', !!result.b64, 'hasUrl:', !!result.url)
-                  writeLine(controller, {
+                  enqueueLine(controller, {
                     type: 'image_result',
                     data: { ...result, size: args.size ?? '1024x1024' },
                   })
@@ -383,7 +301,7 @@ export async function runChatStream(
                 } catch (err) {
                   const msg = err instanceof Error ? err.message : String(err)
                   console.error('[chat] edit_image error:', err)
-                  writeLine(controller, { type: 'text', delta: `\n\n❌ 图片标注失败: ${msg}` })
+                  enqueueLine(controller, { type: 'text', delta: `\n\n❌ 图片标注失败: ${msg}` })
                   currentMsgs.push({
                     role: 'tool', tool_call_id: tc.id,
                     content: JSON.stringify({ success: false, error: msg }),
@@ -400,9 +318,9 @@ export async function runChatStream(
       } catch (err) {
         const raw = err instanceof Error ? err.message : String(err)
         console.error('[chat] stream error:', err)
-        writeLine(controller, { type: 'text', delta: `\n\n❌ 错误: ${formatStreamErrorMessage(raw)}` })
+        enqueueLine(controller, { type: 'text', delta: `\n\n❌ 错误: ${formatStreamErrorMessage(raw)}` })
       } finally {
-        clearInterval(heartbeat)
+        stopHeartbeat()
         controller.close()
         console.log('[chat] stream closed')
       }

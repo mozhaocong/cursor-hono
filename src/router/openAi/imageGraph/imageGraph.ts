@@ -6,16 +6,14 @@
 
 import { ChatOpenAI } from '@langchain/openai'
 import { StateGraph, StateSchema, MessagesValue, END, START } from '@langchain/langgraph'
-import { HumanMessage, AIMessage, BaseMessage } from '@langchain/core/messages'
+import { AIMessage, type BaseMessage } from '@langchain/core/messages'
 import { z } from 'zod'
 import { randomUUID } from 'crypto'
-import {
-  encodeStreamLine,
-  type AgentStreamLine,
-  type TokenUsageStats,
-  type TraceStep,
-} from '../agent/trace'
-import { createOpenAIClient } from '../openai'
+import type { TraceStep } from '../shared/protocol'
+import type { UIMessage } from '../shared/uiMessage'
+import { toBaseMessages } from '../shared/langchainMessages'
+import { enqueueLine, emptyTokenUsage, startHeartbeat } from '../shared/stream'
+import { generateImage } from '../shared/openaiImages'
 
 // ── 状态定义 ──────────────────────────────────────────────────────────────────
 
@@ -68,33 +66,18 @@ function buildGraph(apiKey: string) {
   // generate 节点：调用 gpt-image-2 生成图片
   // gpt-image-2 不支持 response_format 参数，默认返回 URL
   async function generateNode(state: typeof GraphState.State) {
-    const openai = createOpenAIClient(apiKey)
-
-    const response = await openai.images.generate({
-      model: 'gpt-image-2',
-      prompt: state.enhancedPrompt,
-      n: 1,
-      size: state.imageSize as '1024x1024' | '1024x1536' | '1536x1024' | 'auto',
-      quality: state.imageQuality as 'low' | 'medium' | 'high' | 'auto',
-    })
-
-    console.log('[imageGraph] gpt-image-2 raw response:', JSON.stringify({
-      created: response.created,
-      dataLength: response.data?.length,
-      dataKeys: response.data?.[0] ? Object.keys(response.data[0]) : [],
-      url: response.data[0]?.url,
-      b64_json_length: (response.data[0] as { b64_json?: string })?.b64_json?.length,
-    }, null, 2))
-
-    const imageUrl = response.data[0]?.url ?? ''
-    const b64Json = (response.data[0] as { b64_json?: string })?.b64_json ?? ''
-    const revisedPrompt = (response.data[0] as { revised_prompt?: string })?.revised_prompt
-      ?? state.enhancedPrompt
+    const result = await generateImage({ apiKey, prompt: state.enhancedPrompt, size: state.imageSize, quality: state.imageQuality })
 
     return {
       messages: [
         new AIMessage(
-          JSON.stringify({ __imageResult: true, url: imageUrl, b64: b64Json, revisedPrompt, size: state.imageSize })
+          JSON.stringify({
+            __imageResult: true,
+            url: result.url ?? '',
+            b64: result.b64 ?? '',
+            revisedPrompt: state.enhancedPrompt,
+            size: state.imageSize,
+          })
         ),
       ],
     }
@@ -113,46 +96,7 @@ function buildGraph(apiKey: string) {
 
 // ── 工具函数 ──────────────────────────────────────────────────────────────────
 
-export interface UIMessage {
-  role: 'user' | 'assistant' | 'system'
-  parts: { type: string; text?: string }[]
-}
-
-function extractText(msg: UIMessage): string {
-  return msg.parts
-    .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
-    .map((p) => p.text)
-    .join('')
-}
-
-function toBaseMessages(rawMessages: UIMessage[]): BaseMessage[] {
-  return rawMessages
-    .filter((m) => m.role === 'user' || m.role === 'assistant')
-    .map((m) => {
-      const text = extractText(m)
-      return m.role === 'user' ? new HumanMessage(text) : new AIMessage(text)
-    })
-}
-
-function enqueueLine(
-  controller: ReadableStreamDefaultController<Uint8Array>,
-  line: AgentStreamLine
-) {
-  controller.enqueue(encodeStreamLine(line))
-}
-
-function emptyUsage(): TokenUsageStats {
-  return {
-    requests: 0,
-    inputTokens: 0,
-    outputTokens: 0,
-    totalTokens: 0,
-    cachedTokens: 0,
-    reasoningTokens: 0,
-    uncachedInputTokens: 0,
-    byRequest: [],
-  }
-}
+export type { UIMessage }
 
 // ── 流式函数（对外暴露）────────────────────────────────────────────────────────
 
@@ -177,7 +121,7 @@ export async function runImageGraphStream(
   // 通过 input 将图片参数注入初始状态
   const input = { messages, imageSize: size, imageQuality: quality }
 
-  const usage = emptyUsage()
+  const usage = emptyTokenUsage()
   const steps: TraceStep[] = []
   const rawEvents: unknown[] = []
   let stepIndex = 0
@@ -188,10 +132,7 @@ export async function runImageGraphStream(
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       // 每 5 秒发一个空行保活，防止 Bun 默认 10 秒空闲超时（图片生成通常需要 20-60 秒）
-      const enc = new TextEncoder()
-      const heartbeat = setInterval(() => {
-        try { controller.enqueue(enc.encode('\n')) } catch { /* 流已关闭 */ }
-      }, 5000)
+      const stopHeartbeat = startHeartbeat(controller)
 
       try {
         const eventStream = graph.streamEvents(input, { version: 'v2', runId })
@@ -400,7 +341,7 @@ export async function runImageGraphStream(
         const message = err instanceof Error ? err.message : String(err)
         enqueueLine(controller, { type: 'text', delta: `\n\n[错误] ${message}` })
       } finally {
-        clearInterval(heartbeat)
+        stopHeartbeat()
         controller.close()
       }
     },

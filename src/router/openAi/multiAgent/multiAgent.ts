@@ -9,12 +9,9 @@ import {
 import { z } from 'zod'
 import { randomUUID } from 'crypto'
 import { configureOpenAIAgents, OPENAI_MODELS } from '../openai'
-import {
-  encodeStreamLine,
-  handleStreamEvent,
-  TraceCollector,
-  type AgentStreamLine,
-} from '../agent/trace'
+import { handleStreamEvent, TraceCollector } from '../shared/agentTrace'
+import { extractText, type UIMessage } from '../shared/uiMessage'
+import { enqueueLine } from '../shared/stream'
 
 // ── 工具定义 ──────────────────────────────────────────────────────────────────
 const calculateTool = tool({
@@ -97,29 +94,7 @@ const triageAgent = new Agent({
 export const multiAgentRunner = new Runner()
 
 // ── 类型定义 ──────────────────────────────────────────────────────────────────
-interface UIMessagePart {
-  type: string
-  text?: string
-}
-
-export interface UIMessage {
-  role: 'user' | 'assistant' | 'system'
-  parts: UIMessagePart[]
-}
-
-function extractText(msg: UIMessage): string {
-  return msg.parts
-    .filter((p): p is UIMessagePart & { type: 'text'; text: string } => p.type === 'text')
-    .map((p) => p.text)
-    .join('')
-}
-
-function enqueueLine(
-  controller: ReadableStreamDefaultController<Uint8Array>,
-  line: AgentStreamLine
-) {
-  controller.enqueue(encodeStreamLine(line))
-}
+export type { UIMessage }
 
 // ── Multi-Agent 流函数 ────────────────────────────────────────────────────────
 export async function runMultiAgentStream(
