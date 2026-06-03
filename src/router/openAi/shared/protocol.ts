@@ -41,6 +41,25 @@ export interface ImageResultPayload {
   revisedPrompt?: string
 }
 
+// ── 文件导出结果 ──────────────────────────────────────────────────────────────
+
+export interface FileResultPayload {
+  /** 文件名（含扩展名），如 report.md、project.zip */
+  filename: string
+  /** 文件内容：文本文件为原文，zip 为 base64 */
+  content: string
+  /** MIME 类型，如 text/markdown、application/zip */
+  mimeType: string
+  /** 内容字节大小 */
+  size: number
+  /** 内容编码，默认 text；zip 压缩包为 base64 */
+  encoding?: 'text' | 'base64'
+  /** 压缩包内文件数量（仅文件夹导出） */
+  fileCount?: number
+  /** 压缩包内文件路径列表（仅文件夹导出，用于 UI 预览） */
+  entries?: string[]
+}
+
 // ── Trace 步骤与完整 Trace ────────────────────────────────────────────────────
 
 export interface TraceStep {
@@ -83,6 +102,7 @@ export type AgentStreamLine =
   | { type: 'text'; delta: string }
   | { type: 'weather_card'; data: WeatherCardPayload }
   | { type: 'image_result'; data: ImageResultPayload }
+  | { type: 'file_result'; data: FileResultPayload }
   | { type: 'trace_step'; step: TraceStep }
   | { type: 'trace_usage'; usage: TokenUsageStats }
   | { type: 'trace_final'; trace: AgentRunTrace }

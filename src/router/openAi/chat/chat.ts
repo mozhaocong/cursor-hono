@@ -10,6 +10,7 @@ import { optimizeContext, type ChatMessage } from './context'
 import { extractText, type UIMessage, type IncomingAttachment } from '../shared/uiMessage'
 import { enqueueLine, startHeartbeat } from '../shared/stream'
 import { generateImage, editImageFromDataUrl } from '../shared/openaiImages'
+import { buildFilePayload, buildFolderZipPayload } from '../shared/exportFiles'
 
 export type { UIMessage, IncomingAttachment }
 
@@ -26,9 +27,26 @@ const SYSTEM_PROMPT = `你是一个智能助手，支持以下能力：
    - instruction 字段写清楚要在哪里做什么标注（英文、具体位置描述）。
    - 需要用户已上传图片；如果没有上传图片，请告知用户先上传。
 
+3. **export_file**：当用户要求「生成/导出/保存/下载」**单个**文件时使用。
+   - 适用场景：生成报告、导出代码、保存 CSV/JSON、创建 Markdown 文档等。
+   - filename 必须含完整扩展名，如 report.md、data.csv、script.py。
+   - 支持常见文本格式：.md .txt .csv .json .html .ts .tsx .js .jsx .py .java .go .rs .sh .css .yaml .yml .sql 等。
+   - content 为文件的完整文本内容，不要截断，确保内容完整。
+   - 调用工具后，在回复中简短告知用户文件已生成并可下载。
+
+4. **export_folder**：当用户要求导出**多个文件**或**整个项目/文件夹**时使用。
+   - 适用场景：生成多文件项目、导出代码包、批量保存文档等。
+   - folderName 为文件夹/压缩包名称（不含 .zip，系统自动追加），如 my-project、react-app。
+   - files 为文件数组，每项含 path（文件夹内相对路径，如 src/index.ts）和 content（完整文本内容）。
+   - 支持子目录结构：path 可含路径分隔符，如 src/utils/helper.ts。
+   - 单文件请用 export_file；2 个及以上文件或明确要「文件夹/项目/压缩包」时用 export_folder。
+   - 调用工具后，在回复中简短告知用户压缩包已生成并可下载。
+
 工具选择原则：
 - 有上传图片 + 要求标注/修改 → edit_image
 - 无上传图片 / 要求创建新图 → generate_image
+- 要求生成/导出单个文件 → export_file
+- 要求生成/导出多个文件或文件夹 → export_folder
 - 纯文字分析（如找不同、描述图片）→ 直接回答，无需调用工具`
 
 // ── 工具定义 ──────────────────────────────────────────────────────────────────
@@ -92,9 +110,77 @@ const EDIT_IMAGE_TOOL: OpenAI.Chat.ChatCompletionTool = {
   },
 }
 
+const EXPORT_FILE_TOOL: OpenAI.Chat.ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: 'export_file',
+    description:
+      '当用户要求生成、导出、保存或下载**单个**文件时使用。' +
+      '支持 .md .txt .csv .json .html .ts .tsx .js .jsx .py .java .go .rs .sh .css .yaml .yml .sql 等常见文本格式。' +
+      '多个文件或文件夹请用 export_folder。',
+    parameters: {
+      type: 'object',
+      required: ['filename', 'content'],
+      properties: {
+        filename: {
+          type: 'string',
+          description:
+            '文件名（含完整扩展名）。支持 .md .txt .csv .json .html .ts .tsx .js .jsx .py .java .go .rs .sh .css .yaml .yml .sql 等，如 report.md、data.csv、script.py',
+        },
+        content: {
+          type: 'string',
+          description: '文件的完整文本内容，不要截断，确保内容完整可直接保存使用',
+        },
+      },
+    },
+  },
+}
+
+const EXPORT_FOLDER_TOOL: OpenAI.Chat.ChatCompletionTool = {
+  type: 'function',
+  function: {
+    name: 'export_folder',
+    description:
+      '当用户要求导出多个文件、整个项目或文件夹（压缩为 zip 下载）时使用。' +
+      '适用于多文件代码项目、文档集合、配置文件包等。单文件请用 export_file。',
+    parameters: {
+      type: 'object',
+      required: ['folderName', 'files'],
+      properties: {
+        folderName: {
+          type: 'string',
+          description: '文件夹/压缩包名称（不含 .zip），如 my-project、react-starter',
+        },
+        files: {
+          type: 'array',
+          description: '文件夹内的所有文件列表',
+          items: {
+            type: 'object',
+            required: ['path', 'content'],
+            properties: {
+              path: {
+                type: 'string',
+                description:
+                  '文件在文件夹内的相对路径，支持子目录，如 README.md、src/index.ts、src/utils/helper.ts',
+              },
+              content: {
+                type: 'string',
+                description: '该文件的完整文本内容，不要截断',
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+}
+
 // ── 消息转换 ──────────────────────────────────────────────────────────────────
 
-function toOpenAIMessages(rawMessages: UIMessage[], attachments: IncomingAttachment[] = []): ChatMessage[] {
+function toOpenAIMessages(
+  rawMessages: UIMessage[],
+  attachments: IncomingAttachment[] = []
+): ChatMessage[] {
   const filtered = rawMessages.filter(
     (m) => m.role === 'user' || m.role === 'assistant' || m.role === 'system'
   )
@@ -111,7 +197,10 @@ function toOpenAIMessages(rawMessages: UIMessage[], attachments: IncomingAttachm
         if (att.type === 'image') {
           content.push({ type: 'image_url', image_url: { url: att.data, detail: 'high' } })
         } else {
-          content.push({ type: 'text', text: `\n\n[附件: ${att.name}]\n\`\`\`\n${att.data}\n\`\`\`` })
+          content.push({
+            type: 'text',
+            text: `\n\n[附件: ${att.name}]\n\`\`\`\n${att.data}\n\`\`\``,
+          })
         }
       }
 
@@ -122,20 +211,25 @@ function toOpenAIMessages(rawMessages: UIMessage[], attachments: IncomingAttachm
   })
 }
 
-
 // ── 主流函数 ──────────────────────────────────────────────────────────────────
 
 export async function runChatStream(
   rawMessages: UIMessage[],
   apiKey: string,
-  attachments: IncomingAttachment[] = [],
+  attachments: IncomingAttachment[] = []
 ): Promise<ReadableStream<Uint8Array>> {
   const chatClient = createAgentOpenAIClient(apiKey || getAgentApiKey())
   const imgApiKey = getOpenAIApiKey()
   const hasImageAttachment = attachments.some((a) => a.type === 'image')
 
-  console.log('[chat] runChatStream called, msgs:', rawMessages.length,
-    'attachments:', attachments.length, 'hasImage:', hasImageAttachment)
+  console.log(
+    '[chat] runChatStream called, msgs:',
+    rawMessages.length,
+    'attachments:',
+    attachments.length,
+    'hasImage:',
+    hasImageAttachment
+  )
 
   const initialMessages = toOpenAIMessages(rawMessages, attachments)
 
@@ -151,14 +245,17 @@ export async function runChatStream(
 
   // 有上传图片时，把 edit_image 工具加入可选列表
   const tools = hasImageAttachment
-    ? [GENERATE_IMAGE_TOOL, EDIT_IMAGE_TOOL]
-    : [GENERATE_IMAGE_TOOL]
+    ? [GENERATE_IMAGE_TOOL, EDIT_IMAGE_TOOL, EXPORT_FILE_TOOL, EXPORT_FOLDER_TOOL]
+    : [GENERATE_IMAGE_TOOL, EXPORT_FILE_TOOL, EXPORT_FOLDER_TOOL]
 
   // 系统提示（注入工具选择规则）
   const systemMsg: ChatMessage = { role: 'system', content: SYSTEM_PROMPT }
   const messagesWithSystem: ChatMessage[] = [systemMsg, ...optimized]
 
-  console.log('[chat] stream created, tools:', tools.map(t => 'function' in t ? t.function.name : '?'))
+  console.log(
+    '[chat] stream created, tools:',
+    tools.map((t) => ('function' in t ? t.function.name : '?'))
+  )
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -216,8 +313,13 @@ export async function runChatStream(
             }
           }
 
-          console.log(`[chat] loop #${loopCount} stream ended, finishReason: ${finishReason},`,
-            'toolCalls:', toolCallMap.size, 'textLen:', assistantText.length)
+          console.log(
+            `[chat] loop #${loopCount} stream ended, finishReason: ${finishReason},`,
+            'toolCalls:',
+            toolCallMap.size,
+            'textLen:',
+            assistantText.length
+          )
 
           if (finishReason === 'tool_calls' && toolCallMap.size > 0) {
             const toolCalls = Array.from(toolCallMap.values()).map((tc) => ({
@@ -232,23 +334,38 @@ export async function runChatStream(
             } as ChatMessage)
 
             for (const tc of toolCalls) {
-              console.log(`[chat] tool call: ${tc.function.name}, args: ${tc.function.arguments.slice(0, 120)}`)
+              console.log(
+                `[chat] tool call: ${tc.function.name}, args: ${tc.function.arguments.slice(0, 120)}`
+              )
 
               // ── generate_image ─────────────────────────────────────────────
               if (tc.function.name === 'generate_image') {
                 try {
                   const args = JSON.parse(tc.function.arguments) as {
-                    prompt: string; size?: string; quality?: string
+                    prompt: string
+                    size?: string
+                    quality?: string
                   }
                   console.log('[chat] generate_image start, prompt:', args.prompt.slice(0, 80))
-                  const result = await generateImage({ apiKey: imgApiKey, prompt: args.prompt, size: args.size, quality: args.quality })
-                  console.log('[chat] generate_image done, hasB64:', !!result.b64, 'hasUrl:', !!result.url)
+                  const result = await generateImage({
+                    apiKey: imgApiKey,
+                    prompt: args.prompt,
+                    size: args.size,
+                    quality: args.quality,
+                  })
+                  console.log(
+                    '[chat] generate_image done, hasB64:',
+                    !!result.b64,
+                    'hasUrl:',
+                    !!result.url
+                  )
                   enqueueLine(controller, {
                     type: 'image_result',
                     data: { ...result, size: args.size ?? '1024x1024' },
                   })
                   currentMsgs.push({
-                    role: 'tool', tool_call_id: tc.id,
+                    role: 'tool',
+                    tool_call_id: tc.id,
                     content: JSON.stringify({ success: true }),
                   } as ChatMessage)
                 } catch (err) {
@@ -256,12 +373,70 @@ export async function runChatStream(
                   console.error('[chat] generate_image error:', err)
                   enqueueLine(controller, { type: 'text', delta: `\n\n❌ 图片生成失败: ${msg}` })
                   currentMsgs.push({
-                    role: 'tool', tool_call_id: tc.id,
+                    role: 'tool',
+                    tool_call_id: tc.id,
                     content: JSON.stringify({ success: false, error: msg }),
                   } as ChatMessage)
                 }
 
-              // ── edit_image ─────────────────────────────────────────────────
+                // ── export_file ────────────────────────────────────────────────
+              } else if (tc.function.name === 'export_file') {
+                try {
+                  const args = JSON.parse(tc.function.arguments) as {
+                    filename: string
+                    content: string
+                  }
+                  console.log('[chat] export_file:', args.filename, 'len:', args.content.length)
+                  const payload = buildFilePayload(args.filename, args.content)
+                  enqueueLine(controller, { type: 'file_result', data: payload })
+                  currentMsgs.push({
+                    role: 'tool',
+                    tool_call_id: tc.id,
+                    content: JSON.stringify({ success: true, filename: args.filename, size: payload.size }),
+                  } as ChatMessage)
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err)
+                  console.error('[chat] export_file error:', err)
+                  enqueueLine(controller, { type: 'text', delta: `\n\n❌ 文件导出失败: ${msg}` })
+                  currentMsgs.push({
+                    role: 'tool',
+                    tool_call_id: tc.id,
+                    content: JSON.stringify({ success: false, error: msg }),
+                  } as ChatMessage)
+                }
+
+                // ── export_folder ──────────────────────────────────────────────
+              } else if (tc.function.name === 'export_folder') {
+                try {
+                  const args = JSON.parse(tc.function.arguments) as {
+                    folderName: string
+                    files: { path: string; content: string }[]
+                  }
+                  console.log('[chat] export_folder:', args.folderName, 'files:', args.files.length)
+                  const payload = await buildFolderZipPayload(args.folderName, args.files)
+                  enqueueLine(controller, { type: 'file_result', data: payload })
+                  currentMsgs.push({
+                    role: 'tool',
+                    tool_call_id: tc.id,
+                    content: JSON.stringify({
+                      success: true,
+                      filename: payload.filename,
+                      fileCount: payload.fileCount,
+                      size: payload.size,
+                    }),
+                  } as ChatMessage)
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err)
+                  console.error('[chat] export_folder error:', err)
+                  enqueueLine(controller, { type: 'text', delta: `\n\n❌ 文件夹导出失败: ${msg}` })
+                  currentMsgs.push({
+                    role: 'tool',
+                    tool_call_id: tc.id,
+                    content: JSON.stringify({ success: false, error: msg }),
+                  } as ChatMessage)
+                }
+
+                // ── edit_image ─────────────────────────────────────────────────
               } else if (tc.function.name === 'edit_image') {
                 const imgAtt = attachments.find((a) => a.type === 'image')
                 if (!imgAtt) {
@@ -271,17 +446,25 @@ export async function runChatStream(
                     delta: '\n\n⚠️ 请先上传图片，才能使用图片标注功能',
                   })
                   currentMsgs.push({
-                    role: 'tool', tool_call_id: tc.id,
+                    role: 'tool',
+                    tool_call_id: tc.id,
                     content: JSON.stringify({ success: false, error: 'no image attachment' }),
                   } as ChatMessage)
                   continue
                 }
                 try {
                   const args = JSON.parse(tc.function.arguments) as {
-                    instruction: string; size?: string
+                    instruction: string
+                    size?: string
                   }
-                  console.log('[chat] edit_image start, instruction:', args.instruction.slice(0, 80),
-                    'mimeType:', imgAtt.mimeType, 'dataLen:', imgAtt.data.length)
+                  console.log(
+                    '[chat] edit_image start, instruction:',
+                    args.instruction.slice(0, 80),
+                    'mimeType:',
+                    imgAtt.mimeType,
+                    'dataLen:',
+                    imgAtt.data.length
+                  )
                   const result = await editImageFromDataUrl({
                     apiKey: imgApiKey,
                     instruction: args.instruction,
@@ -289,13 +472,19 @@ export async function runChatStream(
                     mimeType: imgAtt.mimeType ?? 'image/png',
                     size: args.size,
                   })
-                  console.log('[chat] edit_image done, hasB64:', !!result.b64, 'hasUrl:', !!result.url)
+                  console.log(
+                    '[chat] edit_image done, hasB64:',
+                    !!result.b64,
+                    'hasUrl:',
+                    !!result.url
+                  )
                   enqueueLine(controller, {
                     type: 'image_result',
                     data: { ...result, size: args.size ?? '1024x1024' },
                   })
                   currentMsgs.push({
-                    role: 'tool', tool_call_id: tc.id,
+                    role: 'tool',
+                    tool_call_id: tc.id,
                     content: JSON.stringify({ success: true }),
                   } as ChatMessage)
                 } catch (err) {
@@ -303,13 +492,13 @@ export async function runChatStream(
                   console.error('[chat] edit_image error:', err)
                   enqueueLine(controller, { type: 'text', delta: `\n\n❌ 图片标注失败: ${msg}` })
                   currentMsgs.push({
-                    role: 'tool', tool_call_id: tc.id,
+                    role: 'tool',
+                    tool_call_id: tc.id,
                     content: JSON.stringify({ success: false, error: msg }),
                   } as ChatMessage)
                 }
               }
             }
-
           } else {
             continueLoop = false
           }
@@ -318,7 +507,10 @@ export async function runChatStream(
       } catch (err) {
         const raw = err instanceof Error ? err.message : String(err)
         console.error('[chat] stream error:', err)
-        enqueueLine(controller, { type: 'text', delta: `\n\n❌ 错误: ${formatStreamErrorMessage(raw)}` })
+        enqueueLine(controller, {
+          type: 'text',
+          delta: `\n\n❌ 错误: ${formatStreamErrorMessage(raw)}`,
+        })
       } finally {
         stopHeartbeat()
         controller.close()
