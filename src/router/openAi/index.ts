@@ -7,6 +7,7 @@ import imageGraphRoute from './imageGraph/route'
 import embeddingRoute from './embedding/route'
 import knowledgeBaseRoute from './knowledgeBase/route'
 import ragGraphRoute from './ragGraph/route'
+import mcpRoute from './mcp/route'
 
 const app = new Hono()
 
@@ -18,5 +19,6 @@ app.route('/', imageGraphRoute)
 app.route('/', embeddingRoute)
 app.route('/', knowledgeBaseRoute)
 app.route('/', ragGraphRoute)
+app.route('/', mcpRoute)
 
 export default app

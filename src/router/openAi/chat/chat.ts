@@ -24,7 +24,10 @@ const SYSTEM_PROMPT = `你是一个智能助手，支持以下能力：
 
 2. **edit_image**：当用户已上传图片，且要求对其进行标注、圈出、高亮、修改时使用。
    - 典型场景：「帮我圈出不同的地方」「在图上标出差异」「请把 X 位置标红」。
-   - instruction 字段写清楚要在哪里做什么标注（英文、具体位置描述）。
+   - **多图场景**：用户可上传多张图片，并在文字中说明「第几张是什么」（如：第1张是 PS 参考图，第2张是原图）。按上传顺序编号为第1张、第2张……
+   - 先根据用户描述理解各张图片的角色，对比参考图与待处理图，再对指定图片调用 edit_image。
+   - imageIndex 指定要编辑的图片序号（从 1 开始）；参考图仅用于对比，不可作为编辑输入。
+   - instruction 字段用英文写清楚要在目标图哪里做什么处理（具体位置、颜色、形状、风格）。
    - 需要用户已上传图片；如果没有上传图片，请告知用户先上传。
 
 3. **export_file**：当用户要求「生成/导出/保存/下载」**单个**文件时使用。
@@ -43,7 +46,8 @@ const SYSTEM_PROMPT = `你是一个智能助手，支持以下能力：
    - 调用工具后，在回复中简短告知用户压缩包已生成并可下载。
 
 工具选择原则：
-- 有上传图片 + 要求标注/修改 → edit_image
+- 有上传图片 + 要求标注/修改/按参考图处理某张图 → edit_image
+- 多张图片时，根据用户文字说明判断各张角色，再对指定序号图片调用 edit_image
 - 无上传图片 / 要求创建新图 → generate_image
 - 要求生成/导出单个文件 → export_file
 - 要求生成/导出多个文件或文件夹 → export_folder
@@ -86,13 +90,20 @@ const EDIT_IMAGE_TOOL: OpenAI.Chat.ChatCompletionTool = {
   function: {
     name: 'edit_image',
     description:
-      '对用户已上传的图片进行标注、圈出、高亮或可视化修改。' +
-      '典型场景：圈出差异、标记位置、添加箭头/文字说明。' +
+      '对用户已上传的指定图片进行标注、圈出、高亮或可视化修改。' +
+      '典型场景：圈出差异、标记位置、添加箭头/文字说明；或按参考图效果处理待编辑图。' +
+      '★ 多图时根据用户文字说明选择 imageIndex，参考图仅用于对比，不可作为编辑输入。' +
       '★ 只有用户已上传图片时才能调用此工具。',
     parameters: {
       type: 'object',
-      required: ['instruction'],
+      required: ['instruction', 'imageIndex'],
       properties: {
+        imageIndex: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            '要编辑的图片序号（从 1 开始，按上传顺序）。根据用户在文字中说的「第几张」选择，如「第2张是原图请处理」则填 2。',
+        },
         instruction: {
           type: 'string',
           description:
@@ -175,6 +186,21 @@ const EXPORT_FOLDER_TOOL: OpenAI.Chat.ChatCompletionTool = {
   },
 }
 
+// ── 多图附件辅助 ──────────────────────────────────────────────────────────────
+
+function getImageAttachments(attachments: IncomingAttachment[]): IncomingAttachment[] {
+  return attachments.filter((a) => a.type === 'image')
+}
+
+function getImageAttachmentByIndex(
+  attachments: IncomingAttachment[],
+  imageIndex: number
+): IncomingAttachment | undefined {
+  const images = getImageAttachments(attachments)
+  const idx = Math.max(1, imageIndex) - 1
+  return images[idx]
+}
+
 // ── 消息转换 ──────────────────────────────────────────────────────────────────
 
 function toOpenAIMessages(
@@ -193,8 +219,14 @@ function toOpenAIMessages(
       const content: OpenAI.Chat.ChatCompletionContentPart[] = []
       if (text) content.push({ type: 'text', text })
 
+      let imageIndex = 0
       for (const att of attachments) {
         if (att.type === 'image') {
+          imageIndex += 1
+          content.push({
+            type: 'text',
+            text: `\n[第${imageIndex}张图片：${att.name}]`,
+          })
           content.push({ type: 'image_url', image_url: { url: att.data, detail: 'high' } })
         } else {
           content.push({
@@ -220,15 +252,16 @@ export async function runChatStream(
 ): Promise<ReadableStream<Uint8Array>> {
   const chatClient = createAgentOpenAIClient(apiKey || getAgentApiKey())
   const imgApiKey = getOpenAIApiKey()
-  const hasImageAttachment = attachments.some((a) => a.type === 'image')
+  const imageAttachments = getImageAttachments(attachments)
+  const hasImageAttachment = imageAttachments.length > 0
 
   console.log(
     '[chat] runChatStream called, msgs:',
     rawMessages.length,
     'attachments:',
     attachments.length,
-    'hasImage:',
-    hasImageAttachment
+    'imageCount:',
+    imageAttachments.length
   )
 
   const initialMessages = toOpenAIMessages(rawMessages, attachments)
@@ -438,28 +471,34 @@ export async function runChatStream(
 
                 // ── edit_image ─────────────────────────────────────────────────
               } else if (tc.function.name === 'edit_image') {
-                const imgAtt = attachments.find((a) => a.type === 'image')
+                const args = JSON.parse(tc.function.arguments) as {
+                  instruction: string
+                  imageIndex?: number
+                  size?: string
+                }
+                const imageIndex = args.imageIndex ?? 1
+                const imgAtt = getImageAttachmentByIndex(attachments, imageIndex)
                 if (!imgAtt) {
-                  console.warn('[chat] edit_image called but no image attachment found')
+                  console.warn('[chat] edit_image called but image not found at index:', imageIndex)
                   enqueueLine(controller, {
                     type: 'text',
-                    delta: '\n\n⚠️ 请先上传图片，才能使用图片标注功能',
+                    delta: `\n\n⚠️ 未找到第 ${imageIndex} 张图片，请检查上传数量或在描述中说明正确的图片序号`,
                   })
                   currentMsgs.push({
                     role: 'tool',
                     tool_call_id: tc.id,
-                    content: JSON.stringify({ success: false, error: 'no image attachment' }),
+                    content: JSON.stringify({ success: false, error: `image index ${imageIndex} not found` }),
                   } as ChatMessage)
                   continue
                 }
                 try {
-                  const args = JSON.parse(tc.function.arguments) as {
-                    instruction: string
-                    size?: string
-                  }
                   console.log(
                     '[chat] edit_image start, instruction:',
                     args.instruction.slice(0, 80),
+                    'imageIndex:',
+                    imageIndex,
+                    'name:',
+                    imgAtt.name,
                     'mimeType:',
                     imgAtt.mimeType,
                     'dataLen:',

@@ -123,6 +123,10 @@ export function formatStreamErrorMessage(raw: string): string {
     if (friendly) return friendly
   }
 
+  if (/401/.test(trimmed) && /api\s*key/i.test(trimmed)) {
+    return 'API Key 无效或未授权（401）：请检查 hono/.env 与 openAI-mcp/.env 中的 OPENAI_API_KEY、OPENAI_BASE_URL 是否一致且有效。'
+  }
+
   const friendly = formatKnownGatewayMessage(trimmed)
   if (friendly) return friendly
 

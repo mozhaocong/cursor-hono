@@ -16,7 +16,11 @@ export function enqueueLine(
   controller: ReadableStreamDefaultController<Uint8Array>,
   line: AgentStreamLine
 ): void {
-  controller.enqueue(encodeStreamLine(line))
+  try {
+    controller.enqueue(encodeStreamLine(line))
+  } catch {
+    /* stream already closed (client disconnected) */
+  }
 }
 
 /**
